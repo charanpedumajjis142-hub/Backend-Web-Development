@@ -1,58 +1,88 @@
+
 'use strict';
 
-// ─── GIVEN FILE — modify only to add caching (do not remove existing code) ───
-// This file sets up the Express app and two routes.
-// Your job: import cacheGet/cacheSet/cacheDel from ./cache and wire up:
-//   GET /feed  → cache-aside with 60s TTL and X-Cache header
-//   POST /posts → cacheDel after db.createPost()
-
+// Load environment variables
 require('dotenv').config();
 
 const express = require('express');
-const db      = require('./db');
-// TODO: import { cacheGet, cacheSet, cacheDel } from './cache'
+const db = require('./db');
+
+// Import Redis cache functions
+const { cacheGet, cacheSet, cacheDel } = require('./cache');
 
 const app = express();
 app.use(express.json());
 
+// Cache configuration
 const FEED_KEY = 'feed:trending';
-const FEED_TTL = 60;   // seconds
+const FEED_TTL = 60; // 60 seconds
 
-app.get('/health', (req, res) => res.json({ ok: true }));
+// Health check route
+app.get('/health', (req, res) => {
+  res.json({ ok: true });
+});
 
-// GET /feed — currently queries the database on EVERY request (no caching).
-// TODO: wrap with cache-aside:
-//   1. cacheGet(FEED_KEY) → if hit, set X-Cache: HIT, log, return
-//   2. on miss: query db, cacheSet(FEED_KEY, posts, FEED_TTL), set X-Cache: MISS, log, return
+// GET /feed - Cache-Aside Pattern
 app.get('/feed', async (req, res) => {
   try {
+    // Step 1: Check Redis cache
+    const cachedPosts = await cacheGet(FEED_KEY);
+
+    // Step 2: If cache exists, return cached data
+    if (cachedPosts !== null) {
+      console.log('[feed] HIT');
+      res.set('X-Cache', 'HIT');
+      return res.json(cachedPosts);
+    }
+
+    // Step 3: Cache miss - fetch data from database
     const t0 = Date.now();
     const posts = await db.getTrendingPosts();
-    console.log(`[feed] DB  ${Date.now() - t0}ms`);   // replace with HIT/MISS logging
-    res.json(posts);
+
+    // Step 4: Store data in Redis for 60 seconds
+    await cacheSet(FEED_KEY, posts, FEED_TTL);
+
+    console.log(`[feed] MISS - DB ${Date.now() - t0}ms`);
+
+    // Step 5: Return database data
+    res.set('X-Cache', 'MISS');
+    return res.json(posts);
+
   } catch (err) {
     console.error('[feed] error:', err);
-    res.status(500).json({ error: 'Internal server error' });
+    return res.status(500).json({
+      error: 'Internal server error'
+    });
   }
 });
 
-// POST /posts — creates a new post.
-// TODO: call cacheDel(FEED_KEY) after db.createPost() to invalidate the stale cache.
+// POST /posts - Create a post and invalidate the feed cache
 app.post('/posts', async (req, res) => {
   try {
+    // Create new post
     const post = await db.createPost(req.body);
-    // TODO: await cacheDel(FEED_KEY);
-    res.status(201).json(post);
+
+    // Delete old cached feed
+    await cacheDel(FEED_KEY);
+
+    return res.status(201).json(post);
+
   } catch (err) {
     console.error('[posts] error:', err);
-    res.status(500).json({ error: 'Internal server error' });
+    return res.status(500).json({
+      error: 'Internal server error'
+    });
   }
 });
 
+// Start server
 const PORT = process.env.PORT || 3000;
 
 if (require.main === module) {
-  app.listen(PORT, () => console.log(`Server on http://localhost:${PORT}`));
+  app.listen(PORT, () => {
+    console.log(`Server on http://localhost:${PORT}`);
+  });
 }
 
+// Export app for automated tests
 module.exports = { app };
